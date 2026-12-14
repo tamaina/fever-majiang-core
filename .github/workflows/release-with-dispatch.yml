@@ -1,0 +1,160 @@
+name: "Release Manager [Dispatch]"
+
+on:
+  workflow_dispatch:
+    inputs:
+      operation:
+        type: choice
+        required: true
+        description: Release operation
+        options:
+          - create-target
+          - prerelease
+          - release-candidate
+          - merge
+        default: create-target
+      version_increment_type:
+        description: "Bump type for create-target"
+        type: choice
+        required: true
+        options: [patch, minor, major]
+        default: patch
+
+permissions: {}
+
+concurrency:
+  group: fever-release-manager
+  cancel-in-progress: false
+
+jobs:
+  guard:
+    if: ${{ github.repository == 'tamaina/fever-majiang-core' }}
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      pull-requests: read
+    outputs:
+      pr_number: ${{ steps.check.outputs.pr_number }}
+      stable_branch: ${{ steps.check.outputs.stable_branch }}
+    steps:
+      - name: Verify GitHub App installation
+        if: vars.RELEASE_MANAGER_READY == 'true' && github.ref == 'refs/heads/master'
+        uses: actions/create-github-app-token@v2
+        with:
+          app-id: ${{ secrets.RELEASE_APP_ID }}
+          private-key: ${{ secrets.RELEASE_APP_PRIVATE_KEY }}
+      - name: Verify release settings and target
+        id: check
+        env:
+          GH_TOKEN: ${{ github.token }}
+          READY: ${{ vars.RELEASE_MANAGER_READY }}
+          DEV: master
+          STABLE: stable
+          OPERATION: ${{ inputs.operation }}
+        run: |
+          set -eu
+          test "$READY" = true || { echo "Follow RELEASING.md before setting RELEASE_MANAGER_READY=true."; exit 1; }
+          test -n "$DEV" && test -n "$STABLE" && test "$DEV" != "$STABLE"
+          git check-ref-format --branch "$DEV" >/dev/null
+          git check-ref-format --branch "$STABLE" >/dev/null
+          test "$GITHUB_REF_TYPE" = branch && test "$GITHUB_REF_NAME" = "$DEV"
+          stable_sha="$(gh api "repos/$GITHUB_REPOSITORY/git/ref/heads/$STABLE" --jq .object.sha)"
+          prs="$(gh pr list --repo "$GITHUB_REPOSITORY" --base "$STABLE" --head "$DEV" --state open --limit 2 --json number,title)"
+          pr="$(jq -r '.[] | select(.title | startswith("Release: ")) | .number' <<<"$prs")"
+          if test "$OPERATION" = create-target; then
+            test "$(jq length <<<"$prs")" = 0 && test "$stable_sha" != "$GITHUB_SHA"
+          else
+            test "$(jq length <<<"$prs")" = 1 && test -n "$pr"
+          fi
+          printf 'pr_number=%s\nstable_branch=%s\n' "$pr" "$STABLE" >> "$GITHUB_OUTPUT"
+
+  validate:
+    needs: guard
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v6
+        with:
+          node-version: '24'
+          package-manager-cache: false
+      - run: npm ci
+      - run: npm run typecheck
+      - run: npm test
+      - run: npm pack --dry-run
+
+  create-target:
+    needs: [guard, validate]
+    if: inputs.operation == 'create-target'
+    permissions:
+      contents: write
+      issues: write
+      pull-requests: write
+    uses: misskey-dev/release-manager-actions/.github/workflows/create-target.yml@527f776c07bdf83262f3b07e9b0bf5d91a2c0c93
+    secrets:
+      RELEASE_APP_ID: ${{ secrets.RELEASE_APP_ID }}
+      RELEASE_APP_PRIVATE_KEY: ${{ secrets.RELEASE_APP_PRIVATE_KEY }}
+    with:
+      use_external_app_to_release: true
+      stable_branch: ${{ needs.guard.outputs.stable_branch }}
+      package_jsons_to_rewrite: package.json package-lock.json
+      indent: '2'
+      draft_prerelease_channel: alpha
+      version_increment_script: |
+        const increment = '${{ inputs.version_increment_type }}';
+        const match = /^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)$/.exec(process.env.CURRENT_VERSION ?? '');
+        if (!match || !['patch', 'minor', 'major'].includes(increment)) {
+          throw new Error('Expected a stable SemVer version and a valid increment');
+        }
+        const [major, minor, patch] = match.slice(1).map(Number);
+        const next = increment === 'major' ? [major + 1, 0, 0]
+          : increment === 'minor' ? [major, minor + 1, 0]
+          : [major, minor, patch + 1];
+        if (!next.every(Number.isSafeInteger)) throw new Error('Unsafe version number');
+        return next.join('.');
+
+
+  prerelease:
+    needs: [guard, validate]
+    if: inputs.operation == 'prerelease' || inputs.operation == 'release-candidate'
+    permissions:
+      contents: write
+      issues: write
+      pull-requests: write
+    uses: misskey-dev/release-manager-actions/.github/workflows/create-prerelease.yml@527f776c07bdf83262f3b07e9b0bf5d91a2c0c93
+    secrets:
+      RELEASE_APP_ID: ${{ secrets.RELEASE_APP_ID }}
+      RELEASE_APP_PRIVATE_KEY: ${{ secrets.RELEASE_APP_PRIVATE_KEY }}
+    with:
+      use_external_app_to_release: true
+      pr_number: ${{ needs.guard.outputs.pr_number }}
+      package_jsons_to_rewrite: package.json package-lock.json
+      indent: '2'
+      draft_prerelease_channel: alpha
+      ready_start_prerelease_channel: beta
+      prerelease_channel: ${{ inputs.operation == 'release-candidate' && 'rc' || '' }}
+      reset_number_on_channel_change: true
+
+  merge:
+    needs: [guard, validate]
+    if: inputs.operation == 'merge'
+    permissions:
+      contents: write
+      issues: write
+      pull-requests: write
+    uses: misskey-dev/release-manager-actions/.github/workflows/merge.yml@527f776c07bdf83262f3b07e9b0bf5d91a2c0c93
+    secrets:
+      RELEASE_APP_ID: ${{ secrets.RELEASE_APP_ID }}
+      RELEASE_APP_PRIVATE_KEY: ${{ secrets.RELEASE_APP_PRIVATE_KEY }}
+    with:
+      use_external_app_to_release: true
+      pr_number: ${{ needs.guard.outputs.pr_number }}
+      package_jsons_to_rewrite: package.json package-lock.json
+      indent: '2'
+      changes_template: |
+        ## Unreleased
+
+        ### Changes

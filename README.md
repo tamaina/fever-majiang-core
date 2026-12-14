@@ -52,3 +52,5 @@ const fourPlayer = require('@aqz/fever-majiang-core/four-player');
 
 ## 作者
 [Satoshi Kobayashi](https://github.com/kobalab)
+
+リリース管理の初回設定・手順は [RELEASING.md](RELEASING.md) を参照してください。

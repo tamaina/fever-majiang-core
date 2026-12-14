@@ -1,0 +1,102 @@
+name: npm staged release
+
+on:
+  release:
+    types: [published]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "既に公開・stableへマージ済みの安定版タグ（例: 1.0.1）"
+        required: true
+        type: string
+
+permissions: {}
+
+concurrency:
+  group: npm-stage-${{ github.event.release.tag_name || inputs.tag }}
+  cancel-in-progress: false
+
+jobs:
+  stage:
+    if: >-
+      github.repository == 'tamaina/fever-majiang-core' &&
+      vars.RELEASE_MANAGER_READY == 'true' &&
+      ((github.event_name == 'release' && !github.event.release.prerelease && !github.event.release.draft) ||
+       (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/master'))
+    runs-on: ubuntu-latest
+    timeout-minutes: 12
+    permissions:
+      contents: read
+      id-token: write
+    env:
+      TAG: ${{ github.event.release.tag_name || inputs.tag }}
+    steps:
+      - name: Verify stable version and published GitHub release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          [[ $TAG =~ ^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ ]]
+          gh release view "$TAG" --repo "$GITHUB_REPOSITORY" --json tagName,isDraft,isPrerelease |
+            jq -e --arg tag "$TAG" '.tagName == $tag and (.isDraft|not) and (.isPrerelease|not)'
+      - uses: actions/checkout@v6
+        with:
+          ref: refs/tags/${{ env.TAG }}
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Confirm the tag is on stable
+        run: |
+          set -euo pipefail
+          # Release Manager creates the release immediately before merging its PR.
+          for attempt in {1..24}; do
+            git fetch --no-tags origin refs/heads/stable:refs/remotes/origin/stable
+            if git merge-base --is-ancestor HEAD refs/remotes/origin/stable; then exit 0; fi
+            sleep 5
+          done
+          echo 'Release tag is not merged to stable. Resolve the release PR before retrying.' >&2
+          exit 1
+      - uses: actions/setup-node@v6
+        with:
+          node-version: '24'
+          registry-url: https://registry.npmjs.org
+          package-manager-cache: false
+      - name: Verify manifest and normalize lockfile root version
+        run: |
+          node --input-type=commonjs <<'NODE'
+          const fs = require('node:fs');
+          const pkg = require('./package.json');
+          const lock = require('./package-lock.json');
+          const expected = '@aqz/fever-majiang-core';
+          if (pkg.name !== expected || pkg.version !== process.env.TAG ||
+              lock.name !== expected || lock.version !== pkg.version ||
+              lock.packages?.['']?.name !== expected) {
+            throw new Error('Package name and release version must match the tag');
+          }
+          // The generic Release Manager rewriter updates only top-level .version.
+          // This updates redundant root metadata in CI, never the dependency tree.
+          lock.packages[''].version = pkg.version;
+          fs.writeFileSync('package-lock.json', JSON.stringify(lock, null, 2) + '\n');
+          NODE
+      - run: npm ci
+      - run: npm run typecheck
+      - run: npm test
+      - run: npm pack --dry-run
+      - name: Stage release for maintainer approval
+        run: |
+          latest="$(npm view @aqz/fever-majiang-core version --json)"
+          LATEST_JSON="$latest" node --input-type=commonjs <<'NODE'
+          const parse = value => {
+            if (!/^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)$/.test(value)) {
+              throw new Error('Expected stable SemVer');
+            }
+            return value.split('.').map(BigInt);
+          };
+          const target = parse(process.env.TAG);
+          const current = parse(JSON.parse(process.env.LATEST_JSON));
+          const firstDiff = target.findIndex((n, i) => n !== current[i]);
+          if (firstDiff < 0 || target[firstDiff] < current[firstDiff]) {
+            throw new Error('Refusing to stage a version at or below npm latest');
+          }
+          NODE
+          npm stage publish --access public --tag latest
+          echo "Review the staged release at https://www.npmjs.com/settings/aqz/packages" >> "$GITHUB_STEP_SUMMARY"
