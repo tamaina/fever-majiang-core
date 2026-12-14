@@ -629,15 +629,12 @@ class Game {
                         if (this._rule['流し満貫は役満扱い'] && this._rule['3p簡易スコア使用'] && this._rule['3p簡易スコア表']) {
                             const table = this._rule['3p簡易スコア表'];
                             const payOya = l == 0; // 和了者が親か
-                            let pay = [0, 0, 0];
                             const chang = model.changbang; // 本場数
                             if (payOya) {
-                                // 親ツモ役満（13以上）: [24000,24000,24000] に本場ごと各+1000
-                                const a = table.oya.tsumo[13][0];
-                                pay = [a, a, a];
+                                // 子2人からそれぞれ役満分と本場分を受け取り、供託は動かさない。
+                                const payment = table.oya.tsumo[13][0] + chang * 1000;
                                 for (let i = 0; i < 3; i++) {
-                                    if (i == l) fenpei[i] += a + chang * 2000 + 0; // 供託は加算しない
-                                    else fenpei[i] -= a + chang * 1000;
+                                    fenpei[i] += i == l ? 2 * payment : -payment;
                                 }
                             }
                             else {
@@ -860,14 +857,7 @@ class Game {
                     this._neng_rong[l] = false;
             }
         }
-        if (this._hule.length == 2 && this._rule['最大同時和了数'] == 2) {
-            let shoupai = ['', '', ''];
-            for (let l of this._hule) {
-                shoupai[l] = model.shoupai[l].toString();
-            }
-            return this.delay(() => this.pingju('两家和', shoupai));
-        }
-        else if (this._hule.length) {
+        if (this._hule.length) {
             return this.delay(() => this.hule());
         }
 
